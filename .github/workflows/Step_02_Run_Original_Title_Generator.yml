@@ -1,15 +1,15 @@
-name: Step 02 - Run Original Title Generator
+name: Step 02 - Original Shorts Title Generator
 
 on:
   workflow_dispatch:
     inputs:
       input_path:
-        description: "Step 01 JSON path under data/"
+        description: "Step 01 JSON path in this repository"
         required: false
         default: "data/Step_01_Collect_Us_Shorts_Candidates.json"
         type: string
       context_size:
-        description: "llama.cpp context size"
+        description: "llama.cpp context size (larger values use more memory)"
         required: false
         default: "4096"
         type: string
@@ -17,12 +17,144 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: step-02-shorts-title-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  run-original-step-02:
-    uses: MageBAK/YouTubeShortsAutomation/.github/workflows/step-02-shorts-title-generator.yml@main
-    with:
-      input_path: ${{ inputs.input_path }}
-      context_size: ${{ inputs.context_size }}
-    secrets:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      SOURCE_REPO_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+  generate-titles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out data repository
+        uses: actions/checkout@v4
+
+      - name: Check out original source repository
+        uses: actions/checkout@v4
+        with:
+          repository: MageBAK/YouTubeShortsAutomation
+          ref: main
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: source-repository
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore llama-server cache
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llama-prebuilt
+          key: llama-server-ubuntu-x64-${{ runner.os }}-b13093
+
+      - name: Install llama.cpp prebuilt
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/llama-prebuilt"
+          RELEASE_URL="https://github.com/ggml-org/llama.cpp/releases/download/b13093/llama-b13093-bin-ubuntu-x64.tar.gz"
+          curl --fail --location --retry 3 "$RELEASE_URL" --output "${RUNNER_TEMP}/llama-prebuilt.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/llama-prebuilt.tar.gz" -C "${RUNNER_TEMP}/llama-prebuilt"
+          SERVER="$(find "${RUNNER_TEMP}/llama-prebuilt" -type f -name llama-server -print -quit)"
+          if [ -z "$SERVER" ]; then
+            echo "::error::llama-server was not present in the Ubuntu x64 prebuilt archive."
+            exit 1
+          fi
+          chmod +x "$SERVER"
+          echo "LLAMA_SERVER_PATH=$SERVER" >> "$GITHUB_ENV"
+
+      - name: Set cached llama-server path
+        if: steps.llama-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          SERVER="$(find "${RUNNER_TEMP}/llama-prebuilt" -type f -name llama-server -print -quit)"
+          if [ -z "$SERVER" ]; then
+            echo "::error::Cached llama-server binary is missing."
+            exit 1
+          fi
+          chmod +x "$SERVER"
+          echo "LLAMA_SERVER_PATH=$SERVER" >> "$GITHUB_ENV"
+
+      - name: Restore Gemma GGUF cache
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/step02-model/google_gemma-4-E4B-it-Q4_K_M.gguf
+          key: gemma-4-e4b-it-q4km-bartowski-v1
+
+      - name: Download Gemma model
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/step02-model"
+          python -m pip install huggingface_hub
+          python - <<'PY'
+          import os
+          from huggingface_hub import hf_hub_download
+          path = hf_hub_download(
+              repo_id="bartowski/google_gemma-4-E4B-it-GGUF",
+              filename="google_gemma-4-E4B-it-Q4_K_M.gguf",
+              local_dir=os.path.join(os.environ["RUNNER_TEMP"], "step02-model"),
+          )
+          print(f"Downloaded model to {path}")
+          PY
+
+      - name: Configure inference resources
+        shell: bash
+        run: |
+          echo "STEP02_MODEL_PATH=${RUNNER_TEMP}/step02-model/google_gemma-4-E4B-it-Q4_K_M.gguf" >> "$GITHUB_ENV"
+          echo "STEP02_CONTEXT_SIZE=${{ inputs.context_size }}" >> "$GITHUB_ENV"
+          echo "STEP02_THREADS=$(nproc)" >> "$GITHUB_ENV"
+          echo "STEP02_SERVER_START_TIMEOUT=600" >> "$GITHUB_ENV"
+          echo "STEP02_INFERENCE_TIMEOUT=1800" >> "$GITHUB_ENV"
+
+      - name: Resolve Step 01 input and output
+        id: paths
+        env:
+          REQUESTED_PATH: ${{ inputs.input_path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          INPUT_PATH="$REQUESTED_PATH"
+          if [ -z "$INPUT_PATH" ]; then
+            INPUT_PATH="data/Step_01_Collect_Us_Shorts_Candidates.json"
+          fi
+          if [ ! -f "$GITHUB_WORKSPACE/$INPUT_PATH" ]; then
+            echo "::error::Step 01 input not found: $INPUT_PATH"
+            exit 1
+          fi
+          OUTPUT_DIR="$(dirname "$INPUT_PATH")"
+          OUTPUT_PATH="$GITHUB_WORKSPACE/$OUTPUT_DIR/Step_02_Shorts_Title_Pipeline.json"
+          echo "STEP02_INPUT_PATH=$GITHUB_WORKSPACE/$INPUT_PATH" >> "$GITHUB_ENV"
+          echo "STEP02_OUTPUT_PATH=$OUTPUT_PATH" >> "$GITHUB_ENV"
+          echo "output_relative=$OUTPUT_DIR/Step_02_Shorts_Title_Pipeline.json" >> "$GITHUB_OUTPUT"
+
+      - name: Run original Python source unchanged
+        working-directory: ${{ github.workspace }}
+        run: python "$GITHUB_WORKSPACE/source-repository/Step_02_Shorts_Title_Generator.py"
+
+      - name: Commit generated JSON to this data repository
+        env:
+          OUTPUT_PATH: ${{ steps.paths.outputs.output_relative }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "$OUTPUT_PATH" ]; then
+            echo "::error::Step 02 output was not created: $OUTPUT_PATH"
+            exit 1
+          fi
+          if [ -z "$(git status --porcelain -- "$OUTPUT_PATH")" ]; then
+            echo "Step 02 output is unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+users.noreply.github.com"
+          git add "$OUTPUT_PATH"
+          git commit -m "Generate Step 02 Shorts title candidates"
+          git push
