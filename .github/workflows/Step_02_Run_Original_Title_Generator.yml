@@ -1,0 +1,28 @@
+name: Step 02 - Run Original Title Generator
+
+on:
+  workflow_dispatch:
+    inputs:
+      input_path:
+        description: "Step 01 JSON path under data/"
+        required: false
+        default: "data/Step_01_Collect_Us_Shorts_Candidates.json"
+        type: string
+      context_size:
+        description: "llama.cpp context size"
+        required: false
+        default: "4096"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  run-original-step-02:
+    uses: MageBAK/YouTubeShortsAutomation/.github/workflows/step-02-shorts-title-generator.yml@main
+    with:
+      input_path: ${{ inputs.input_path }}
+      context_size: ${{ inputs.context_size }}
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      SOURCE_REPO_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
